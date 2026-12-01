@@ -1,0 +1,10 @@
+streamlit
+python-dotenv
+pymupdf
+pdfplumber
+google-genai
+sentence-transformers
+chromadb
+langchain-text-splitters
+pillow
+youtube-transcript-api
