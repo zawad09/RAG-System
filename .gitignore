@@ -7,3 +7,5 @@ chroma_db/
 extracted_figures/
 research-paper-assistant.zip
 .vscode/
+
+*.zip

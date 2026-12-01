@@ -7,6 +7,7 @@ app.py is responsible for wiring this up to the UI and managing session state.
 
 import os
 import re
+import sys
 import json
 import time
 import urllib.parse
@@ -170,17 +171,107 @@ def _is_transient_error(error: Exception) -> bool:
     return _error_kind(error) != "other"
 
 
+def _log(message: str) -> None:
+    """Prints a diagnostic line to the terminal running the app (stderr), so failures
+    that are retried or hidden behind a friendly UI message are still visible."""
+    print(f"[rpa] {message}", file=sys.stderr, flush=True)
+
+
+def _find_values(obj, key: str):
+    """Yields every value stored under `key` anywhere inside nested dicts/lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                yield v
+            yield from _find_values(v, key)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _find_values(item, key)
+
+
+def _suggested_retry_delay(error: Exception):
+    """Seconds Google says to wait before retrying (from the error's RetryInfo, or
+    'retry in 41.2s' in its message), or None if it doesn't say."""
+    for value in _find_values(getattr(error, "details", None), "retryDelay"):
+        match = re.match(r"\s*([0-9.]+)\s*s", str(value))
+        if match:
+            return float(match.group(1))
+    match = re.search(r"retry in ([0-9.]+)\s*s", str(getattr(error, "message", "") or ""), re.I)
+    return float(match.group(1)) if match else None
+
+
+def _quota_scope(error: Exception):
+    """For a 429: 'day' if a per-day quota was hit, 'minute' if per-minute, else None.
+    Read from the quota IDs Google attaches, e.g. GenerateRequestsPerDayPerProjectPerModel-FreeTier."""
+    ids = [str(v).lower() for v in _find_values(getattr(error, "details", None), "quotaId")]
+    if any("perday" in i for i in ids):
+        return "day"
+    if any("perminute" in i for i in ids):
+        return "minute"
+    return None
+
+
+def _describe_error(error: Exception) -> str:
+    """Short technical description for logs and the details line shown to the user."""
+    if _is_timeout_error(error):
+        return "timed out"
+    code, status = getattr(error, "code", None), getattr(error, "status", None)
+    if code or status:
+        scope = _quota_scope(error)
+        return f"{code} {status}".strip() + (f" ({scope} quota)" if scope else "")
+    return type(error).__name__
+
+
 def _wait_before_retry(error: Exception) -> bool:
-    """Sleeps an appropriate time and returns True if the error is transient
-    (worth retrying); returns False for real errors that should be raised."""
+    """Decides whether an error is worth retrying, sleeping first if so.
+    Returns True if the caller should retry, False if it should give up / re-raise.
+
+    - rate limit: waits the delay Google suggests (default config value). Gives up at
+      once if a DAILY quota is used up or the wait would be too long — waiting won't help.
+    - overload / timeout: short pause, then retry.
+    - anything else: a real error, don't retry.
+    """
     kind = _error_kind(error)
     if kind == "rate_limit":
-        time.sleep(config.RATE_LIMIT_RETRY_WAIT_SECONDS)
-    elif kind in ("overload", "deadline"):
+        delay = _suggested_retry_delay(error)
+        if delay is None:
+            delay = config.RATE_LIMIT_RETRY_WAIT_SECONDS
+        if _quota_scope(error) == "day" or delay > config.MAX_RATE_LIMIT_WAIT_SECONDS:
+            _log(f"{_describe_error(error)} — quota won't clear soon, not retrying this model")
+            return False
+        _log(f"{_describe_error(error)} — waiting {delay + 1:.0f}s then retrying")
+        time.sleep(delay + 1)
+        return True
+    if kind in ("overload", "deadline"):
+        _log(f"{_describe_error(error)} — retrying in {config.SERVER_OVERLOAD_RETRY_WAIT_SECONDS}s")
         time.sleep(config.SERVER_OVERLOAD_RETRY_WAIT_SECONDS)
+        return True
+    return False
+
+
+def _friendly_failure_message(failures: list) -> str:
+    """User-facing message naming the REAL cause, built from [(model, error), ...]."""
+    kinds = [_error_kind(err) for _, err in failures]
+    scopes = [_quota_scope(err) for _, err in failures if _error_kind(err) == "rate_limit"]
+
+    if "rate_limit" in kinds:
+        if "day" in scopes:
+            lead = ("You've used up today's free Gemini quota for this model (a daily limit). "
+                    "It resets at midnight Pacific time. Until then you can wait, switch the "
+                    "model in config.py, or enable billing in Google AI Studio.")
+        else:
+            lead = ("You've hit Gemini's per-minute usage limit. Wait about a minute and try "
+                    "again. (Processing PDFs with many figures uses up the per-minute "
+                    "allowance, so give it a minute after processing before chatting.)")
+    elif all(k == "deadline" for k in kinds):
+        lead = ("Gemini took too long to answer, even after trying a backup model. Try again, "
+                "or ask a more specific question — broad questions over a lot of text take longest.")
     else:
-        return False
-    return True
+        lead = ("Gemini is overloaded right now, even after trying a backup model. This is "
+                "usually temporary — please try again in a minute.")
+
+    details = "; ".join(f"{model}: {_describe_error(err)}" for model, err in failures)
+    return f"{lead}\n\n(Technical details — {details})"
 
 
 # ==============================================================================
@@ -510,6 +601,7 @@ def _call_agent_model(client: genai.Client, model_name: str, user_question: str,
                 raise
             last_error = e
             if _error_kind(e) == "deadline":
+                _log(f"{model_name}: {_describe_error(e)} — not retrying the same slow request")
                 raise  # don't retry a slow model with the same request
             if not _wait_before_retry(e):
                 raise
@@ -522,13 +614,14 @@ def _run_agent(client: genai.Client, user_question: str, tools: list, system_ins
 
     Tries config.AGENT_MODEL first (better multi-step reasoning). If that model is
     overloaded (503), rate-limited (429) or too slow (504 / timeout), automatically
-    falls back to config.EXTRACTION_MODEL (a lighter, faster, usually more available
-    model) rather than failing outright.
+    falls back to config.EXTRACTION_MODEL (a lighter, faster model with its own quota)
+    rather than failing outright.
 
     chat_history (optional): prior turns as [{"role": "user"/"assistant", "content": str}, ...],
     NOT including the current user_question, so follow-ups resolve against context.
     """
     max_retries = max_retries or config.MAX_RETRIES
+    failures = []  # [(model name, error)] — used to explain WHY it failed
 
     try:
         return _call_agent_model(
@@ -539,28 +632,29 @@ def _run_agent(client: genai.Client, user_question: str, tools: list, system_ins
     except Exception as primary_error:
         if not _is_retryable_error(primary_error):
             raise
-        last_error = primary_error
-        if config.EXTRACTION_MODEL != config.AGENT_MODEL:
-            try:
-                return _call_agent_model(
-                    client, config.EXTRACTION_MODEL, user_question, tools, system_instruction,
-                    max_retries=2, chat_history=chat_history,
-                    timeout_seconds=config.FALLBACK_AGENT_TIMEOUT_SECONDS,
-                )
-            except Exception as fallback_error:
-                if not _is_retryable_error(fallback_error):
-                    raise
-                last_error = fallback_error
+        failures.append((config.AGENT_MODEL, primary_error))
+        _log(f"{config.AGENT_MODEL} failed ({_describe_error(primary_error)}); "
+             f"trying fallback {config.EXTRACTION_MODEL}")
 
-    if not _is_transient_error(last_error):
+    if config.EXTRACTION_MODEL != config.AGENT_MODEL:
+        try:
+            return _call_agent_model(
+                client, config.EXTRACTION_MODEL, user_question, tools, system_instruction,
+                max_retries=2, chat_history=chat_history,
+                timeout_seconds=config.FALLBACK_AGENT_TIMEOUT_SECONDS,
+            )
+        except Exception as fallback_error:
+            if not _is_retryable_error(fallback_error):
+                raise
+            failures.append((config.EXTRACTION_MODEL, fallback_error))
+            _log(f"fallback {config.EXTRACTION_MODEL} failed too ({_describe_error(fallback_error)})")
+
+    if not _is_transient_error(failures[-1][1]):
         # A real problem (bad API key, invalid request, ...) — don't disguise it as
         # "try again later"; let the caller show the actual error.
-        raise last_error
+        raise failures[-1][1]
 
-    return ("The AI service is overloaded or didn't respond in time, even after trying a "
-            "backup model. This is usually temporary — please try again in a moment. "
-            "If it keeps happening, try a more specific question (very broad questions "
-            "about a long video take the longest).")
+    return _friendly_failure_message(failures)
 
 
 def ask_agent(client: genai.Client, user_question: str, search_papers_tool, list_available_papers,

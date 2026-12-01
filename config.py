@@ -31,6 +31,10 @@ MAX_RETRIES = 2  # 2 tries per model is enough given we now fall back to a 2nd m
 # Per-request time limits for the chat agent (seconds). The agent can be slow: it may
 # read a whole video transcript and reason over it. If the main model exceeds its limit
 # we switch to the faster fallback model rather than waiting again.
+# If Gemini says "retry in N seconds" we wait that long — but never longer than this.
+# (A daily quota would ask for hours; waiting for that is pointless, so we give up instead.)
+MAX_RATE_LIMIT_WAIT_SECONDS = 60
+
 AGENT_TIMEOUT_SECONDS = 120
 FALLBACK_AGENT_TIMEOUT_SECONDS = 60
 
